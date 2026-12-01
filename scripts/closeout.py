@@ -2,6 +2,7 @@
 """Read-only closeout checks over explicitly selected original project sources."""
 import argparse
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,10 @@ import sys
 sys.dont_write_bytecode = True
 import harness as h
 import markdown_support as md
+
+
+BLOCK_HTML = re.compile(r'^ {0,3}</?[A-Za-z][\w-]*(?:[ \t>]|$)', re.M)
+CONTAINER_FENCE = re.compile(r'^(?: {1,3}| {0,3}(?:[-+*]|\d+[.)])[ \t]+)(?:`{3,}|~{3,})', re.M)
 
 
 def verdict(status, **details):
@@ -27,6 +32,7 @@ def identity(status_path, text, task_path, prefixes, definitions_text=None):
     definitions = '\n'.join(line for line in definitions_source.splitlines()
                             if re.match(r'^ {0,3}\[[^\]]+\]:', line))
     entries, missing, ambiguous = [], [], []
+    html_container = BLOCK_HTML.search(cleaned)
     for prefix in dict.fromkeys(prefixes):
         matches = [(i, line) for i, line in enumerate(cleaned.splitlines(), 1)
                    if line.lstrip().startswith(prefix)]
@@ -44,7 +50,7 @@ def identity(status_path, text, task_path, prefixes, definitions_text=None):
                 entries.append({'line': number, 'matches_task': targets[0] == task_path.resolve()})
     if any(not entry['matches_task'] for entry in entries):
         return verdict('failed', entries=entries, missing_prefixes=missing, ambiguous_lines=ambiguous)
-    return verdict('unknown' if missing or ambiguous else 'passed', entries=entries,
+    return verdict('unknown' if missing or ambiguous or html_container else 'passed', entries=entries,
                    missing_prefixes=missing, ambiguous_lines=ambiguous)
 
 
@@ -58,16 +64,39 @@ def checklist(task_path, sections, claim):
         except md.MarkdownError as exc:
             unknown.append(str(exc))
             continue
-        if re.search(r'^(?: {4,}|\t)[ \t]*(?:[-+*]|\d+[.)])\s+\[', body, re.M):
+        if re.search(r'^(?: {0,3}(?:>[ \t]?)+)?(?: {4,}|\t)[ \t]*(?:[-+*]|\d+[.)])\s+\[', body, re.M):
             unknown.append(f'{section}: 缩进复选项可能是嵌套义务或代码示例，须人工核对')
+        # The shared masker supports top-level fences. A list-indented fence can
+        # end with its container, so its apparent section remainder is ambiguous.
+        if CONTAINER_FENCE.search(body):
+            unknown.append(f'{section}: 列表或缩进围栏须人工核对')
+        visible = md.markdown_structure(body, preserve_inline=True)
+        quote = re.compile(r'^ {0,3}(?:>[ \t]?)+')
+        def quote_depth(line):
+            match = quote.match(line)
+            return match[0].count('>') if match else 0
+
+        groups = itertools.groupby(visible.splitlines(keepends=True), key=quote_depth)
+        lines = []
+        for quoted, group in groups:
+            block = ''.join(quote.sub('', line) if quoted else line for line in group)
+            if quoted and CONTAINER_FENCE.search(block):
+                unknown.append(f'{section}: 引用中的列表或缩进围栏须人工核对')
+            lines.extend(md.markdown_structure(block, preserve_inline=True).splitlines() if quoted else block.splitlines())
+        if BLOCK_HTML.search('\n'.join(lines)):
+            unknown.append(f'{section}: HTML 容器内的清单须人工核对')
         found = False
-        for line in md.markdown_structure(body, preserve_inline=True).splitlines():
-            match = re.match(r'^\s*(?:[-+*]|\d+[.)])\s+\[([^\]]*)\][ \t]*(.*)$', line)
+        for line in lines:
+            if re.match(r'^\s*(?:(?:[-+*]|\d+[.)])\s+){2,}\[', line):
+                unknown.append(f'{section}: 嵌套复选项须人工核对')
+            match = re.match(r'^\s*(?:[-+*]|\d+[.)])\s+\[([^\]]*)\](?:[ \t]+(.*)|$)', line)
             if not match:
+                if re.match(r'^\s*(?:[-+*]|\d+[.)])\s+\[[ xX]\]', line):
+                    unknown.append(f'{section}: 复选标记后缺少空白')
                 continue
             found = True
-            item = {'section': section, 'text': match[2]}
-            if not match[2].strip():
+            item = {'section': section, 'text': match[2] or ''}
+            if not item['text'].strip():
                 unknown.append(f'{section}: 复选项缺少对象')
             elif match[1] == ' ':
                 opened.append(item)

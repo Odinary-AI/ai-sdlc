@@ -5,8 +5,62 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 import uuid
+
+class CountedResult(unittest.TextTestResult):
+    """Count terminal outcomes, including individual subtests and fixture errors."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = 0
+        self.subtest_parents = set()
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        if test not in self.subtest_parents:
+            self.passed += 1
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.passed += 1
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        self.subtest_parents.add(test)
+        if err is None:
+            self.passed += 1
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        parent = getattr(test, 'test_case', None)
+        if parent is not None:
+            self.subtest_parents.add(parent)
+
+    def counts(self, *, include_skip_ids=True):
+        failed = len(self.failures) + len(self.unexpectedSuccesses)
+        errors = len(self.errors)
+        skipped = len(self.skipped)
+        counts = dict(total=self.passed + failed + errors + skipped, failed=failed,
+                      errors=errors, skipped=skipped)
+        if skipped and include_skip_ids:
+            counts['skipped_tests'] = [test.id() for test, _ in self.skipped]
+        return counts
+
+
+def run_uncached(load_suite):
+    original_prefix = sys.pycache_prefix
+    original_write_setting = sys.dont_write_bytecode
+    with tempfile.TemporaryDirectory(prefix='ai-sdlc-pycache-') as cache:
+        try:
+            sys.pycache_prefix = cache
+            sys.dont_write_bytecode = True
+            return unittest.TextTestRunner(verbosity=2, resultclass=CountedResult).run(load_suite())
+        finally:
+            sys.pycache_prefix = original_prefix
+            sys.dont_write_bytecode = original_write_setting
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -18,13 +72,9 @@ def main():
     counts = {'total':0, 'failed':0, 'errors':0, 'skipped':0}
     successful = False
     try:
-        suite = unittest.defaultTestLoader.discover(a.start, pattern=a.pattern)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        result = run_uncached(lambda: unittest.defaultTestLoader.discover(a.start, pattern=a.pattern))
         successful = result.wasSuccessful()
-        counts.update(total=result.testsRun, failed=len(result.failures) + len(result.unexpectedSuccesses),
-                      errors=len(result.errors), skipped=len(result.skipped))
-        if result.skipped:
-            counts['skipped_tests'] = [test.id() for test, _ in result.skipped]
+        counts = result.counts()
     except (ImportError, OSError) as exc:
         print(f'无法发现测试: {exc}', file=sys.stderr)
         counts.update(total=1, errors=1)

@@ -17,17 +17,25 @@ import uuid
 import fcntl
 import importlib.util
 
-VERSION = '2.3.0-dev.1'
+VERSION = '2.4.0-dev.2'
 STRUCTURED_TASK_VERSIONS = (2, 3)
 TASK_STATE_LABELS = {'not_started': '未开始', 'in_progress': '进行中', 'blocked': '阻塞',
                      'interrupted': '已中断', 'completed': '已完成', 'cancelled': '已取消'}
 PACKAGE = Path(__file__).resolve().parents[1]
-_markdown_spec = importlib.util.spec_from_file_location('ai_sdlc_markdown_support', PACKAGE/'scripts/markdown_support.py')
-markdown_support = importlib.util.module_from_spec(_markdown_spec)
-_markdown_spec.loader.exec_module(markdown_support)
-_scan_spec = importlib.util.spec_from_file_location('ai_sdlc_scan_coverage', PACKAGE/'scripts/scan_coverage.py')
-scan_coverage = importlib.util.module_from_spec(_scan_spec)
-_scan_spec.loader.exec_module(scan_coverage)
+
+
+def load_packaged_script(name):
+    path = PACKAGE/'scripts'/f'{name}.py'
+    qualified = f'ai_sdlc_{name}'
+    spec = importlib.util.spec_from_file_location(qualified, path)
+    module = importlib.util.module_from_spec(spec)
+    # Evidence identifies the source file, so execute its current bytes.
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+    return module
+
+
+markdown_support = load_packaged_script('markdown_support')
+scan_coverage = load_packaged_script('scan_coverage')
 DEFAULTS = {'entrypoint': 'README.md', 'agent_policy': 'AGENTS.md',
             'requirements': 'docs/requirements.md', 'validation': 'TESTING.md',
             'status': 'docs/status.md'}
@@ -44,12 +52,16 @@ class HarnessError(Exception):
 
 class TaskCommittedError(HarnessError):
     """The authority was saved; only its derived status still needs syncing."""
-    def __init__(self, t, cause):
-        super().__init__(f'任务已保存，状态摘要待同步: {cause}；运行 sync-status {t["id"]}，不要重放原动作')
+    def __init__(self, t, cause, status_synced=False):
+        action = f'close {t["id"]}' if status_synced else f'sync-status {t["id"]}'
+        pending = '交付回执待补' if status_synced else '状态摘要待同步'
+        super().__init__(f'任务已保存，{pending}: {cause}；运行 {action}，不要重放原动作')
         self.result = {'status': 'partial', 'error': str(self), 'task_committed': True,
                        'task_id': t['id'], 'task_state': t['state'],
-                       'updated_at': t['updated_at'], 'status_synced': False,
-                       'next_action': f'sync-status {t["id"]}'}
+                       'updated_at': t['updated_at'], 'status_synced': status_synced,
+                       'next_action': action}
+        if status_synced:
+            self.result['receipt_pending'] = True
 
 def require(condition, message):
     if not condition:
@@ -57,6 +69,28 @@ def require(condition, message):
 
 def now():
     return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def registration_stamp(root, tid):
+    """Allocate a lexically ordered timestamp while holding the project lock."""
+    stamp = dt.datetime.now(dt.timezone.utc)
+    locations = [
+        (safe(root, f'.harness/evidence/{tid}').glob('RUN-*'), r'RUN-(\d{8}T\d{12})-.*'),
+        (safe(root, f'.harness/close/{tid}').glob('*.json'), r'(\d{8}T\d{12})\.json'),
+        (safe(root, f'.harness/reconciliations/{tid}').glob('*/*.json'), r'(\d{8}T\d{12})-.*\.json'),
+    ]
+    for paths, pattern in locations:
+        for path in paths:
+            match = re.fullmatch(pattern, path.name)
+            if not match:
+                continue
+            try:
+                registered = dt.datetime.strptime(match[1], '%Y%m%dT%H%M%S%f').replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                continue
+            if registered >= stamp:
+                stamp = registered + dt.timedelta(microseconds=1)
+    return stamp.strftime('%Y%m%dT%H%M%S%f')
+
 
 def digest(value):
     raw = value if isinstance(value, bytes) else json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
@@ -183,6 +217,7 @@ def validate_config(root, c, check_ids=None):
             safe(root, path)
         require(isinstance(check.get('timeout', 300), (int, float)) and 0 < check.get('timeout', 300) <= 86400, f'{cid}: timeout 无效')
         require(isinstance(check.get('environment', []), list) and all(isinstance(x, str) and x for x in check.get('environment', [])), f'{cid}: environment 无效')
+        require(type(check.get('independent_acceptance', False)) is bool, f'{cid}: independent_acceptance 须为布尔值')
         sections = check.get('rule_sections', {})
         require(isinstance(sections, dict) and set(sections) <= {'requirements', 'validation', 'agent_policy'}, f'{cid}: rule_sections 职责无效')
         for role, titles in sections.items():
@@ -374,9 +409,7 @@ def adopt(root, mapping_path=None, apply=False):
     require(isinstance(mapping.get('authorities', {}), dict), 'authorities 必须为对象')
     cp = safe(root, '.harness/project.json')
     if 'check_suggestions' in mapping:
-        spec = importlib.util.spec_from_file_location('sdlc_git_checks', PACKAGE/'scripts/git_checks.py')
-        git_checks = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(git_checks)
+        git_checks = load_packaged_script('git_checks')
         existing = config(root) if cp.exists() else {'checks': {}}
         try:
             git_checks.validated_suggestions({**existing, **mapping})
@@ -406,28 +439,53 @@ def adopt(root, mapping_path=None, apply=False):
         require(key not in mapping or mapping[key] == c[key], f'{key} 与新建配置不一致')
     # Validate against the actual project so existing symlink aliases are visible.
     validate_config(root, c)
-    actions = []
-    for role, rel in authorities.items():
-        p = safe(root, rel)
-        require(not p.exists() or p.is_file(), f'目标不是文件: {rel}')
-        actions.append({'role': role, 'path': rel, 'action': 'reused' if p.exists() else 'created'})
-        if not p.exists():
-            template = PACKAGE/'assets/templates/core'/DEFAULTS.get(role, '')
-            require(template.is_file(), f'附加职责 {role} 先创建实际文件再映射')
+    def plan():
+        paths = {safe(root, rel).resolve() for rel in authorities.values()}
+        internal = {safe(root, f'.harness/{name}').resolve()
+                    for name in ('project.json', 'lock', 'adoption.json', 'evidence', 'close',
+                                 'actions', 'reconciliations', 'migrations', 'reports', 'codex')}
+        actions = []
+        for role, rel in authorities.items():
+            p = safe(root, rel)
+            resolved = p.resolve()
+            require(not p.exists() or p.is_file(), f'目标不是文件: {rel}')
+            require(not any(parent.exists() and not parent.is_dir() for parent in p.parents),
+                    f'目标的父路径不是目录: {rel}')
+            require(not (set(resolved.parents) & paths), f'职责文件路径互为父子: {rel}')
+            require(not any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in internal),
+                    f'职责目标与执行器存储冲突: {rel}')
+            if not p.exists():
+                template = PACKAGE/'assets/templates/core'/DEFAULTS.get(role, '')
+                require(template.is_file(), f'附加职责 {role} 先创建实际文件再映射')
+            actions.append({'role': role, 'path': rel, 'action': 'reused' if p.exists() else 'created'})
+        return actions
+
+    actions = plan()
     if not apply:
         return {'action': 'preview', 'files': actions, 'note': '尚未写入；--apply 实际建立缺失文件，随后填写并检查。'}
     with lock(root):
         require(not cp.exists(), '接入配置刚被其他执行者创建，请重新读取')
-        receipt = {'time': now(), 'files': [], 'ready': False}
-        write_json(safe(root, '.harness/adoption.json'), receipt)
+        actions = plan()
+        receipt_path = safe(root, '.harness/adoption.json')
+        previous = load(receipt_path) if receipt_path.exists() else {}
+        history = list(previous.get('attempts', []))
+        if previous:
+            history.append({key: value for key, value in previous.items() if key != 'attempts'})
+        receipt = {'time': now(), 'files': [], 'ready': False, 'attempts': history}
+        write_json(receipt_path, receipt)
         for item in actions:
             p = safe(root, item['path'])
             if not p.exists():
                 template = PACKAGE/'assets/templates/core'/DEFAULTS.get(item['role'], '')
-                require(template.is_file(), f'附加职责 {item["role"]} 先创建实际文件再映射')
-                atomic(p, template.read_text())
+                content = template.read_text()
+                receipt['pending'] = {**item, 'expected_sha256': digest(content.encode())}
+                write_json(receipt_path, receipt)
+                atomic(p, content)
+                receipt.pop('pending')
+            else:
+                item['action'] = 'reused'
             receipt['files'].append(item)
-            write_json(safe(root, '.harness/adoption.json'), receipt)
+            write_json(receipt_path, receipt)
         write_json(cp, c)
     return {'action': 'applied', **doctor(root, c)}
 
@@ -746,8 +804,10 @@ def reconcile_run(root, c, tid, runid, outcome, source, damaged=False):
                   'source_sha256': material_digest(root, source, tid, kind), 'time': now()}
         if damaged:
             result['kind'] = 'damaged'
-        result['sha256'] = digest(result)
-        name = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%f-') + uuid.uuid4().hex
+        stamp = registration_stamp(root, tid)
+        result['registered_at'] = stamp
+        result['sha256'] = digest({k: v for k, v in result.items() if k != 'sha256'})
+        name = stamp + '-' + uuid.uuid4().hex
         rel = f'.harness/reconciliations/{tid}/{runid}/{name}.json'
         write_json(safe(root, rel), result)
         return {'receipt': rel, **result}
@@ -1001,8 +1061,11 @@ def fingerprints(root, c, t, cid):
             file_modes[str(x.relative_to(root))] = x.stat().st_mode & 0o111
     environment = {'python': sys.version, 'platform': sys.platform}
     environment.update({k: digest(os.environ.get(k)) for k in chk.get('environment', [])})
+    check_contract = contract(t)
+    if chk.get('independent_acceptance'):
+        check_contract['acceptance'] = [ac for ac in t['acceptance'] if cid in ac['checks']]
     result = {'files': files, 'file_modes': file_modes, 'environment': environment, 'check': digest(chk),
-            'contract': digest(contract(t)), 'confirmation': digest(c.get('confirmation_source')),
+            'contract': digest(check_contract), 'confirmation': digest(c.get('confirmation_source')),
             'runner': digest({'harness': file_digest(Path(__file__)),
                               'markdown_support': file_digest(Path(markdown_support.__file__))})}
     adapter = packaged_adapter_identity(root, chk['argv'])
@@ -1116,10 +1179,11 @@ def verify(root, c, tid, cid):
         require(cid in {x for ac in t['acceptance'] for x in ac['checks']}, '检查不在当前任务验收范围')
         chk = c['checks'][cid]
         initial = fingerprints(root, c, t, cid)
-        runid = dt.datetime.now(dt.timezone.utc).strftime('RUN-%Y%m%dT%H%M%S%f-') + uuid.uuid4().hex[:8]
+        stamp = registration_stamp(root, tid)
+        runid = 'RUN-' + stamp + '-' + uuid.uuid4().hex[:8]
         run = f'.harness/evidence/{tid}/{runid}'
         rec = {'schema_version': 2, 'task_id': tid, 'run_id': runid, 'check_id': cid,
-               'started_at': now(), 'finished_at': None, 'argv': chk['argv'], 'cwd': str(root),
+               'started_at': now(), 'registered_at': stamp, 'finished_at': None, 'argv': chk['argv'], 'cwd': str(root),
                'overall_status': 'running', 'verification_status': 'unverified', 'exit_code': None,
                'inputs': initial, 'validity': 'indeterminate', 'counts': None, 'reason': '', 'pid': os.getpid()}
         safe(root, run).mkdir(parents=True, exist_ok=False)
@@ -1194,9 +1258,7 @@ def gate(root, stage, source='worktree', ref=None):
             or (stage == 'delivery' and source == 'commit' and isinstance(ref, str) and ref),
             'task使用worktree；commit使用index；delivery使用commit并明确--ref')
     require(os.environ.get('AI_SDLC_GATE_ROOT') != str(root), '同一项目检查不能递归调用gate')
-    spec = importlib.util.spec_from_file_location('gate_snapshot', PACKAGE/'scripts/evidence_snapshot.py')
-    snapshot_tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(snapshot_tool)
+    snapshot_tool = load_packaged_script('evidence_snapshot')
     identity, selected = None, None
     if source == 'worktree':
         c = load(safe(root, '.harness/project.json'))
@@ -1531,7 +1593,7 @@ def assess(root, c, t):
     if dispositions.exists():
         names.update(p.name for p in dispositions.iterdir() if p.is_dir())
     dirs = [base/name for name in sorted(names, reverse=True)]
-    records, reconciliations, damaged_after = [], {}, None
+    records, reconciliations, damaged_after, registered_after = [], {}, None, None
     for directory in dirs:
         try:
             safe(root, str(directory.relative_to(root)))
@@ -1540,6 +1602,9 @@ def assess(root, c, t):
             if resolution is not None:
                 reconciliations[directory.name] = resolution['sha256']
                 if resolution.get('kind') == 'damaged':
+                    registered = resolution.get('registered_at')
+                    if registered:
+                        registered_after = max(registered_after or registered, registered)
                     cutoff = dt.datetime.fromisoformat(resolution['time'])
                     damaged_after = max(damaged_after, cutoff) if damaged_after else cutoff
                     continue
@@ -1554,11 +1619,19 @@ def assess(root, c, t):
             add_gap(f'无效执行回执 {directory.name}: {exc}', 'invalid_run_receipt',
                     '先核对现场与原回执，保留原件；按损坏回执流程追加处置并取得所需新证据，不直接重试未知操作。',
                     'run', directory.name, [str((directory/'summary.json').relative_to(root))])
+    # Newly registered attempts are authoritative even when an old receipt has
+    # a manually named directory. Old attempts keep their previous relative order.
+    records.sort(key=lambda pair: pair[1].get('registered_at') or '', reverse=True)
     if damaged_after is not None:
         for cid in task_check_ids(t):
             matches = [r for _, r in records if r.get('check_id') == cid]
             try:
-                fresh = bool(matches) and dt.datetime.fromisoformat(matches[0]['started_at']) > damaged_after
+                latest = matches[0] if matches else {}
+                stamp = latest.get('registered_at')
+                if stamp and registered_after:
+                    fresh = stamp > registered_after
+                else:
+                    fresh = bool(matches) and not registered_after and dt.datetime.fromisoformat(latest['started_at']) > damaged_after
             except (KeyError, ValueError, TypeError):
                 fresh = False
             if not fresh:
@@ -1653,6 +1726,9 @@ def assess(root, c, t):
 def close(root, c, tid, complete=False, review_source=None):
     with lock(root):
         t, body = read_task(root, tid)
+        if complete:
+            require(t['schema_version'] in STRUCTURED_TASK_VERSIONS, '旧任务先 migrate-task；普通 close 可核对原件')
+            require(t['state'] != 'cancelled', '已取消任务不能完成')
         assessed = dict(t)
         if complete and t['schema_version'] in STRUCTURED_TASK_VERSIONS:
             for key in ('review_source','review_sha256','review_kind','review_record_sha256','review_inputs_sha256'):
@@ -1692,13 +1768,86 @@ def close(root, c, tid, complete=False, review_source=None):
                 exc.result['error'] += '；' + followup
                 exc.result['next_action'] += '；' + followup
                 raise
-        if complete and result['conditions_met']:
-            result['record_fingerprint'] = assess(root, c, t)['record_fingerprint']
-        result['task_state'] = t['state']
-        path = f'.harness/close/{tid}/{dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%f")}.json'
-        write_json(safe(root, path), result)
+        try:
+            if complete and result['conditions_met']:
+                result['record_fingerprint'] = assess(root, c, t)['record_fingerprint']
+            result['task_state'] = t['state']
+            path = f'.harness/close/{tid}/{registration_stamp(root, tid)}.json'
+            write_json(safe(root, path), result)
+        except (HarnessError, OSError) as exc:
+            if complete:
+                raise TaskCommittedError(t, exc, status_synced=True) from exc
+            raise
         result['receipt'] = path
         return result
+
+def handoff_blocks(document):
+    """Read explicit top-level machine fences, leaving examples inert."""
+    blocks, fence, body = [], None, []
+    source = markdown_support.markdown_structure(document, preserve_fences=True)
+    for line in source.splitlines(keepends=True):
+        text = line.rstrip()
+        if fence:
+            marker, label = fence
+            if re.fullmatch(r' {0,3}' + re.escape(marker[0]) + '{' + str(len(marker)) + ',}', text):
+                if label == 'harness-handoff':
+                    blocks.append(''.join(body))
+                fence = None
+            else:
+                body.append(line)
+        else:
+            require(not re.match(r'^ {0,3}</?[A-Za-z][\w-]*(?:[ \t>]|$)', text),
+                    '承接来源含 HTML 块，须选明确的 Markdown 来源')
+            match = markdown_support.opening_fence(text)
+            if match:
+                fence = (match[2], match[3].strip() if not match[1] else '')
+                body = []
+    require(not fence or fence[1] != 'harness-handoff', '承接数据块围栏未关闭')
+    return blocks
+
+
+def handoff(root, source=None):
+    """List recoverable tasks and explicitly recorded follow-on evidence."""
+    links = {}
+    if source:
+        document = safe(root, source).read_text()
+        blocks = handoff_blocks(document)
+        require(len(blocks) == 1, '承接来源须含一个 harness-handoff 数据块')
+        entries = json.loads(blocks[0])
+        require(isinstance(entries, list), '承接来源须为数组')
+        for entry in entries:
+            require(isinstance(entry, dict), '承接条目须为对象')
+            prior, successor = entry['task'], entry['successor']
+            read_task(root, prior)
+            follow_on, _ = read_task(root, successor)
+            require(prior != successor, '承接任务须不同于原任务')
+            nonempty(entry.get('scope'), '承接范围')
+            evidence = entry.get('evidence')
+            nonempty(evidence, '承接依据')
+            path = safe(root, evidence)
+            require(path.is_file() and path.stat().st_size > 0, '承接依据缺失或为空')
+            coverage = entry.get('coverage')
+            require(coverage in ('partial', 'complete'), '承接范围须声明 partial 或 complete')
+            links.setdefault(prior, []).append({
+                'successor': successor, 'successor_state': follow_on['state'],
+                'scope': entry['scope'], 'evidence': evidence, 'coverage': coverage,
+            })
+    tasks, unreadable = [], []
+    directory = safe(root, 'docs/tasks')
+    for path in sorted(directory.glob('*.md')):
+        try:
+            if not re.search(r'^```harness-task\b', safe(root, str(path.relative_to(root))).read_text(), re.M):
+                continue
+            task, _ = read_task(root, path.stem)
+        except (HarnessError, OSError, UnicodeError) as exc:
+            unreadable.append({'path': str(path.relative_to(root)), 'error': str(exc)})
+            continue
+        if task.get('state') in ('in_progress', 'blocked', 'interrupted'):
+            tasks.append({'task_id': task['id'], 'state': task['state'], 'goal': task['goal'],
+                          'next_action': task['next_action'], 'handoffs': links.get(task['id'], [])})
+    return {'tasks': tasks, 'source': source, 'unreadable': unreadable,
+            'boundary': '无承接依据须核对；已有承接仅覆盖所述范围，保留原任务状态并核对承接证据。'}
+
 
 def resume(root, c, tid, activate=False):
     with lock(root):
@@ -1792,6 +1941,8 @@ def main(argv=None):
     p = sub.add_parser('close', help='重新核对交付条件；可据实标记完成'); p.add_argument('task'); p.add_argument('--complete', action='store_true'); p.add_argument('--review-source', help='项目内已有的非空审阅文件路径，可引用任务正文；不是会话原话')
     p.add_argument('--format', choices=['json','text'], default='json', help='文本验收视图或完整 JSON；不改变判定与命令副作用')
     p = sub.add_parser('pause', help='保存中断状态及下一动作'); p.add_argument('task'); p.add_argument('--next', required=True)
+    p = sub.add_parser('handoff', help='只读列出进行中、阻塞和中断任务及明确承接')
+    p.add_argument('--source', help='承接依据所在项目内 Markdown 文件')
     p = sub.add_parser('resume', help='读取任务、证据与下一动作'); p.add_argument('task'); p.add_argument('--activate', action='store_true')
     p.add_argument('--format', choices=['json','text'], default='json', help='文本摘要或完整 JSON；不改变执行状态')
     p = sub.add_parser('migrate-task', help='旧任务升级预览；--apply 保留原件并写入'); p.add_argument('task'); p.add_argument('--apply', action='store_true')
@@ -1806,6 +1957,8 @@ def main(argv=None):
         require(root.is_dir(), '目标项目目录不存在')
         if a.command == 'adopt':
             result = adopt(root, a.mapping, a.apply)
+        elif a.command == 'handoff':
+            result = handoff(root, a.source)
         elif a.command == 'gate':
             result = gate(root, a.stage, a.source, a.ref)
         else:

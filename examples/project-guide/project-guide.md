@@ -1,8 +1,8 @@
 <!-- guide-meta
 {
-  "date": "2026-11-18",
-  "version": "2.3.0-dev.1",
-  "identity": "发布适配源 SHA256 e908bee6861417d2214c6681c67d1c18cb90dec454041e0e7d4990107230d4dc",
+  "date": "2026-12-02",
+  "version": "2.4.0-dev.2",
+  "identity": "发布适配源 SHA256 1bb307f66281bc74cd8871ac5d075f17604cef635bcff4599651cb6bc6ac3bf9",
   "scope": "ai-sdlc项目概览参考快照；保留概览与三图，开发任务、实时状态及私有证据不随包。图来源改用包内同概念的规则或实现，不表示本机安装或远端发布已完成。现行规则以包内原文为准。",
   "title": "ai-sdlc · 项目概览与工程全景",
   "sources": [

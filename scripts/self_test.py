@@ -8,10 +8,14 @@ test a consumer project's adapters, product behavior, or platform hooks.
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+
+adapter = Path(__file__).resolve().with_name('unittest_report.py')
+run_uncached = runpy.run_path(str(adapter))['run_uncached']
 
 HARNESS = Path(__file__).resolve().with_name('harness.py')
 
@@ -141,9 +145,8 @@ class MechanismTests(unittest.TestCase):
 
 
 def main():
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(MechanismTests)
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    report = {'total':result.testsRun, 'failed':len(result.failures) + len(result.unexpectedSuccesses), 'errors':len(result.errors), 'skipped':len(result.skipped)}
+    result = run_uncached(lambda: unittest.defaultTestLoader.loadTestsFromTestCase(MechanismTests))
+    report = result.counts()
     target = os.environ.get('AI_PROJECT_HARNESS_REPORT')
     if target:
         path = Path(target); path.parent.mkdir(parents=True, exist_ok=True)

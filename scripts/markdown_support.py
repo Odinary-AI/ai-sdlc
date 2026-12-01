@@ -17,7 +17,14 @@ def blank_markdown(value):
     return re.sub(r'[^\n]', ' ', value)
 
 
-def markdown_structure(text, preserve_inline=False):
+def opening_fence(line):
+    match = re.fullmatch(r'( {0,3})(`{3,}|~{3,})(.*)', line)
+    if match and not (match[2][0] == '`' and '`' in match[3]):
+        return match
+    return None
+
+
+def markdown_structure(text, preserve_inline=False, *, preserve_fences=False):
     """Mask examples/comments without letting their literals consume real text."""
 
     # Exclusions share source order: fences in comments and comments in code
@@ -29,13 +36,16 @@ def markdown_structure(text, preserve_inline=False):
             line_end = body.find('\n', i)
             line_end = len(body) if line_end < 0 else line_end + 1
             line = body[i:line_end]
-            marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line.rstrip('\r\n'))
-            if marker and not (marker[1][0] == '`' and '`' in marker[2]):
-                closing = re.compile(r'^ {0,3}' + re.escape(marker[1][0]) +
-                                     '{' + str(len(marker[1])) + r',}[ \t]*\r?$', re.M)
+            fence = opening_fence(line.rstrip('\r\n'))
+            if fence:
+                marker = fence[2]
+                closing = re.compile(r'^ {0,3}' + re.escape(marker[0]) +
+                                     '{' + str(len(marker)) + r',}[ \t]*\r?$', re.M)
                 close = closing.search(body, line_end)
                 end = close.end() if close else len(body)
-                cleaned.append(blank_markdown(body[i:end])); i = end
+                literal = body[i:end]
+                cleaned.append(literal if preserve_fences else blank_markdown(literal))
+                i = end
                 continue
             if line.startswith(('    ', '\t')):
                 cleaned.append(blank_markdown(line)); i = line_end
