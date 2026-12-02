@@ -3,7 +3,7 @@ name: ai-sdlc
 description: Explicitly invoked project engineering mechanism for individual developers and one-person companies. Adopt a project, execute or resume an authorized task, review or clean a code diff, govern legacy code and project files, walk through architecture and module contracts, carry out integrated project governance, and check evidence-backed delivery. Invoke only when the user explicitly requests this skill; ordinary discussion does not authorize adoption.
 license: MIT
 metadata:
-  version: "2.4.0-dev.3"
+  version: "2.4.0-dev.4"
 ---
 
 # AI工程机制
@@ -13,6 +13,8 @@ metadata:
 用户显式调用后，在当前授权任务内持续执行适用步骤，不要求用户逐条提醒。新会话沿[项目接手与任务恢复](references/lifecycle.md#项目接手与任务恢复)定位事实；Skill 加载与已采纳项目规则的生效边界见[任务流程](references/lifecycle.md#模式与生效边界)。
 
 首次安装、体验或排查上手问题时，使用面向人的[使用入口](README.md)及[首任务教程](examples/first-task/README.md)；已有项目执行仍沿下述规则，不默认重跑教程。
+
+实际任务先读取[开工与交付沟通](references/lifecycle.md#开工与交付沟通)，按原样使用四个标题和顺序。开工待人决定也按开工格式提出选择，已获授权直接推进。
 
 ## 选择当前工作
 
@@ -46,7 +48,7 @@ metadata:
 
 恢复与交付命令提供验收—检查—证据视图及失效定位；接入或相关机制变化时可复用随包自检。用法和边界见[脚本接口](references/cli.md#诊断与验收视图)。
 
-完成交付时让人看到：结果入口、已验证范围、实际证据、未完成项、下一动作及是否需要决定。开始、重要发现、阻碍和交付时用简洁自然语言说明；技术日志留在证据目录。
+重要发现和阻碍及时简报。技术日志留在证据目录。
 
 面向人的说明及 AI 交接中的自然语言，沿用项目标准术语，明确动作主体和对象。执行前必须知道的条件放在动作前；通常一句话表达一个主要动作或判断。区分事实、推断和待确认事项。简化表达时保留授权、范围、例外、要求强度和不确定性。已有结构化字段保持其定义，不用笼统的“完成”合并不同状态。
 
