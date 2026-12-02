@@ -17,7 +17,7 @@ import uuid
 import fcntl
 import importlib.util
 
-VERSION = '2.4.0-dev.5'
+VERSION = '2.4.0-dev.6'
 STRUCTURED_TASK_VERSIONS = (2, 3)
 TASK_STATE_LABELS = {'not_started': '未开始', 'in_progress': '进行中', 'blocked': '阻塞',
                      'interrupted': '已中断', 'completed': '已完成', 'cancelled': '已取消'}
@@ -1723,6 +1723,13 @@ def assess(root, c, t):
             'review_inputs_sha256': review_inputs,
             'contract': digest(contract(t)), 'boundary': '机械条件检查；不证明人工来源真实性、需求语义正确或平台强制阻断。'}
 
+CLOSE_GAP_PREFIX = '处理交付缺口：'
+
+
+def blocked_recovery(tid):
+    return f'blocked 状态可直接更新内容；需执行 verify 时，先核对现场并运行 resume {tid} --activate'
+
+
 def close(root, c, tid, complete=False, review_source=None):
     with lock(root):
         t, body = read_task(root, tid)
@@ -1749,8 +1756,8 @@ def close(root, c, tid, complete=False, review_source=None):
                 raise HarnessError(f'{exc}；--review-source 须为项目内已有的非空审阅文件路径，可引用任务正文；不能直接填写会话原话') from exc
             if not result['conditions_met']:
                 t['state'] = 'blocked'
-                recovery = f'blocked 状态可直接更新内容；需执行 verify 时，先核对现场并运行 resume {tid} --activate'
-                t['next_action'] = '处理交付缺口：' + '; '.join(result['gaps']) + '；' + recovery
+                recovery = blocked_recovery(tid)
+                t['next_action'] = CLOSE_GAP_PREFIX + '; '.join(result['gaps']) + '；' + recovery
                 result['boundary'] += ' ' + recovery
             else:
                 t['state'] = 'completed'
@@ -1857,7 +1864,14 @@ def resume(root, c, tid, activate=False):
             require(t['state'] != 'cancelled', '已取消任务需新建有明确授权的任务')
             if t['state'] == 'completed':
                 t['next_action'] = '核对恢复原因、现行任务范围和证据，继续当前授权内尚未完成的工作。'
+            generated_blocked_action = (t['state'] == 'blocked'
+                                        and t['next_action'].startswith(CLOSE_GAP_PREFIX)
+                                        and t['next_action'].endswith('；' + blocked_recovery(tid)))
             t['state'] = 'in_progress'
+            if generated_blocked_action:
+                gaps = assess(root, c, t)['gaps']
+                t['next_action'] = (CLOSE_GAP_PREFIX + '; '.join(gaps) if gaps else
+                                    '复核当前实际差异和有效证据，按任务验收范围继续交付。')
             write_task(root, c, t, body)
         assessment = assess(root, c, t)
         return {'task': t, 'assessment': assessment, 'summary': human_summary(t, assessment), 'task_record': str(task_path(root, tid)),

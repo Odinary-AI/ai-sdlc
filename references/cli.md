@@ -310,7 +310,7 @@ task["human_acceptance"]["AC-01"] = {
 
 任务是保存事实，状态摘要是派生视图。任务文件成功保存后若摘要写入失败，CLI仍返回2，但stderr JSON为status=partial，并含task_committed=true、task_id、task_state、updated_at、status_synced=false和next_action。此时不要重放begin/update/pause/activate/complete，先读取任务确认，再执行`sync-status TASK-001`。该命令只刷新指定任务的摘要（可重复执行），不改任务状态/时间、审阅绑定或RUN，不执行验证命令。它会重新核对当前证据以生成摘要，成功仅代表摘要同步，不代表任务验收通过。若失败动作是close --complete，partial还含receipt_pending=true；摘要同步后按next_action再运行不带--complete的`close TASK-001`，仅补当前交付检查回执，供Stop等消费者核对，不重复完成动作。摘要标记本身损坏时先修复标记，命令不猜测覆盖人工正文。正常返回结构不变；进程被强制终止而无结果时，仍须先读取现场判断提交情况。
 
-`blocked`本身不阻止按[任务快照更新](#任务快照更新)修改内容。若接着需要运行验证，核对现场后执行 `resume TASK-001 --activate`，再 `verify TASK-001 CHECK_ID`，其中检查ID取自本任务验收。已有证据仍有效且只补齐记录时，不因收尾失败自动重跑检查。
+`blocked`本身不阻止按[任务快照更新](#任务快照更新)修改内容。若接着需要运行验证，核对现场后执行 `resume TASK-001 --activate`，再 `verify TASK-001 CHECK_ID`，其中检查ID取自本任务验收。激活后按当前验收重新计算执行器生成的缺口提示，更新任务及其摘要。已补齐的缺口不继续列为下一动作，用户填写的下一动作保持。已有证据仍有效且只补齐记录时，不因收尾失败自动重跑检查。
 
 重新交付时可用 `close TASK-001 --complete --review-source docs/tasks/TASK-001.md`；路径必须对应真实非空审阅内容，也可换为项目内独立审阅文件。会话原话不能直接用作该路径，人工验收来源与差异审阅材料是不同职责。
 
