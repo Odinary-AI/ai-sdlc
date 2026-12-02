@@ -3,7 +3,7 @@ name: ai-sdlc
 description: Explicitly invoked project engineering mechanism for individual developers and one-person companies. Adopt a project, execute or resume an authorized task, review or clean a code diff, govern legacy code and project files, walk through architecture and module contracts, carry out integrated project governance, and check evidence-backed delivery. Invoke only when the user explicitly requests this skill; ordinary discussion does not authorize adoption.
 license: MIT
 metadata:
-  version: "2.4.0-dev.2"
+  version: "2.4.0-dev.3"
 ---
 
 # AI工程机制
